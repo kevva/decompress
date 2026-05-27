@@ -13,6 +13,7 @@ const rimrafP = pify(rimraf);
 test.serial.afterEach('ensure decompressed files and directories are cleaned up', async () => {
 	await rimrafP(path.join(__dirname, 'directory'));
 	await rimrafP(path.join(__dirname, 'dist'));
+	await rimrafP(path.join(__dirname, 'dist-evil'));
 	await rimrafP(path.join(__dirname, 'example.txt'));
 	await rimrafP(path.join(__dirname, 'file.txt'));
 	await rimrafP(path.join(__dirname, 'edge_case_dots'));
@@ -157,4 +158,15 @@ test.serial('throw when chained symlinks to /tmp/dist allow escape outside root 
 	await t.throwsAsync(async () => {
 		await m(path.join(__dirname, 'fixtures', 'slip3.zip'), '/tmp/dist');
 	}, {message: /Refusing/});
+});
+
+test.serial('throw when symlink target shares output path as string prefix (indexOf bypass)', async t => {
+	// Regression test for the indexOf prefix confusion bypass.
+	// A symlink pointing to '../dist-evil' resolves to a sibling whose path
+	// starts with the output path string 'dist' — indexOf passes it, startsWith + sep does not.
+	fs.mkdirSync(path.join(__dirname, 'dist-evil'), {recursive: true});
+	await t.throwsAsync(async () => {
+		await m(path.join(__dirname, 'fixtures', 'slip-prefix.tar.gz'), path.join(__dirname, 'dist'));
+	}, {message: /Refusing/});
+	t.false(fs.existsSync(path.join(__dirname, 'dist-evil', 'pwned.txt')));
 });
