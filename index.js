@@ -26,7 +26,7 @@ const safeMakeDir = (dir, realOutputPath) => {
 			return safeMakeDir(parent, realOutputPath);
 		})
 		.then(realParentPath => {
-			if (realParentPath.indexOf(realOutputPath) !== 0) {
+			if (realParentPath !== realOutputPath && !realParentPath.startsWith(realOutputPath + path.sep)) {
 				throw (new Error('Refusing to create a directory outside the output path.'));
 			}
 
@@ -103,7 +103,7 @@ const extractFile = (input, output, opts) => runPlugins(input, opts).then(files 
 			.then(realOutputPath => {
 				return fsP.realpath(path.dirname(dest))
 					.then(realDestinationDir => {
-						if (realDestinationDir.indexOf(realOutputPath) !== 0) {
+						if (realDestinationDir !== realOutputPath && !realDestinationDir.startsWith(realOutputPath + path.sep)) {
 							throw (new Error('Refusing to write outside output directory: ' + realDestinationDir));
 						}
 					});
