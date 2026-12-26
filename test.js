@@ -158,3 +158,132 @@ test.serial('throw when chained symlinks to /tmp/dist allow escape outside root 
 		await m(path.join(__dirname, 'fixtures', 'slip3.zip'), '/tmp/dist');
 	}, {message: /Refusing/});
 });
+
+// The plugins only parse the archive, so entries can be passed in directly
+const extract = (entries, output) => m(Buffer.alloc(0), output, {
+	plugins: [() => Promise.resolve(entries.map(x => Object.assign({
+		data: Buffer.from('new'),
+		mode: 0o644,
+		mtime: new Date(),
+		type: 'file'
+	}, x)))]
+});
+
+const setup = async () => {
+	const root = path.join(__dirname, 'dist');
+	const output = path.join(root, 'output');
+
+	await fsP.mkdir(root);
+	await fsP.mkdir(output);
+	await fsP.mkdir(path.join(root, 'output-sibling'));
+	await fsP.writeFile(path.join(root, 'outside.txt'), 'original');
+
+	return {root, output, outside: path.join(root, 'outside.txt')};
+};
+
+const testPosix = process.platform === 'win32' ? test.skip : test.serial;
+
+test.serial('throw when a hard link points outside the root', async t => {
+	const {output, outside} = await setup();
+
+	for (const linkname of [outside, '../outside.txt', path.relative(process.cwd(), outside)]) {
+		await t.throwsAsync(extract([{path: 'link', type: 'link', linkname}], output)); // eslint-disable-line no-await-in-loop
+		t.false(await pathExists(path.join(output, 'link'))); // eslint-disable-line no-await-in-loop
+	}
+
+	await t.throwsAsync(extract([{path: 'link', type: 'link', linkname: outside}], output), {message: /Refusing/});
+});
+
+test.serial('throw when a symlink points outside the root', async t => {
+	const {output, outside} = await setup();
+
+	for (const linkname of [outside, '../outside.txt', '../output-sibling', '../missing']) {
+		await t.throwsAsync(extract([{path: 'link', type: 'symlink', linkname}], output), {message: /Refusing/}); // eslint-disable-line no-await-in-loop
+		t.deepEqual(await fsP.readdir(output), []); // eslint-disable-line no-await-in-loop
+	}
+});
+
+test.serial('do not write through a link with the same path as a file', async t => {
+	const {output, outside} = await setup();
+
+	for (const type of ['link', 'symlink']) {
+		await t.throwsAsync(extract([{path: 'file', type, linkname: outside}, {path: 'file'}], output)); // eslint-disable-line no-await-in-loop
+		t.is(await fsP.readFile(outside, 'utf8'), 'original'); // eslint-disable-line no-await-in-loop
+	}
+});
+
+testPosix('do not write to a sibling directory with the same prefix', async t => {
+	const {root, output} = await setup();
+	await fsP.symlink('../output-sibling', path.join(output, 'link'));
+
+	await t.throwsAsync(extract([{path: 'link/file'}], output), {message: /Refusing/});
+	t.deepEqual(await fsP.readdir(path.join(root, 'output-sibling')), []);
+});
+
+testPosix('throw when chained symlinks point outside the root', async t => {
+	const {output} = await setup();
+
+	await t.throwsAsync(extract([
+		{path: 'a/b', type: 'directory'},
+		{path: 'a/b/up', type: 'symlink', linkname: '../..'},
+		{path: 'link', type: 'symlink', linkname: 'a/b/up/../outside.txt'}
+	], output), {message: /Refusing/});
+	t.false(await pathExists(path.join(output, 'link')));
+});
+
+testPosix('throw when a later symlink makes an earlier one point outside the root', async t => {
+	const {output} = await setup();
+
+	await t.throwsAsync(extract([
+		{path: 'a', type: 'directory'},
+		{path: 'link', type: 'symlink', linkname: 'a/b/../outside.txt'},
+		{path: 'a/b', type: 'symlink', linkname: '..'}
+	], output), {message: /Refusing/});
+	await t.throwsAsync(fsP.readlink(path.join(output, 'link')));
+});
+
+testPosix('hard link to a symlink links the file it points to', async t => {
+	const {output} = await setup();
+
+	await extract([
+		{path: 'a/file'},
+		{path: 'a/symlink', type: 'symlink', linkname: 'file'},
+		{path: 'link', type: 'link', linkname: 'a/symlink'}
+	], output);
+	t.is(await fsP.readFile(path.join(output, 'link'), 'utf8'), 'new');
+	t.false((await fsP.lstat(path.join(output, 'link'))).isSymbolicLink());
+});
+
+testPosix('do not hard link to a dangling symlink', async t => {
+	const {output} = await setup();
+
+	await t.throwsAsync(extract([
+		{path: 'a/symlink', type: 'symlink', linkname: '../missing'},
+		{path: 'link', type: 'link', linkname: 'a/symlink'}
+	], output));
+	await t.throwsAsync(fsP.readlink(path.join(output, 'link')));
+});
+
+testPosix('allow dangling and chained symlinks inside the root', async t => {
+	const {output} = await setup();
+
+	await extract([
+		{path: 'a/first', type: 'symlink', linkname: '../b/second'},
+		{path: 'b/second', type: 'symlink', linkname: '../file'},
+		{path: 'b/dangling', type: 'symlink', linkname: '../missing/file'},
+		{path: 'file'}
+	], output);
+	t.is(await fsP.readFile(path.join(output, 'a/first'), 'utf8'), 'new');
+	t.is(await fsP.readlink(path.join(output, 'b/dangling')), '../missing/file');
+});
+
+test.serial('extract hard links relative to the root of the archive', async t => {
+	const {output} = await setup();
+
+	await extract([
+		{path: 'a/link', type: 'link', linkname: 'a/file'},
+		{path: 'a/file'}
+	], output);
+	t.is(await fsP.readFile(path.join(output, 'a/link'), 'utf8'), 'new');
+	t.is((await fsP.stat(path.join(output, 'a/file'))).nlink, 2);
+});
