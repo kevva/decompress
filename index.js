@@ -19,6 +19,12 @@ const runPlugins = (input, opts) => {
 	return Promise.all(opts.plugins.map(x => x(input, opts))).then(files => files.reduce((a, b) => a.concat(b)));
 };
 
+const isInside = (target, root) => {
+	const relative = path.relative(root, target);
+
+	return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+};
+
 const safeMakeDir = (dir, realOutputPath) => {
 	return fsP.realpath(dir)
 		.catch(_ => {
@@ -26,7 +32,7 @@ const safeMakeDir = (dir, realOutputPath) => {
 			return safeMakeDir(parent, realOutputPath);
 		})
 		.then(realParentPath => {
-			if (realParentPath.indexOf(realOutputPath) !== 0) {
+			if (!isInside(realParentPath, realOutputPath)) {
 				throw (new Error('Refusing to create a directory outside the output path.'));
 			}
 
@@ -51,6 +57,88 @@ const preventWritingThroughSymlink = (destination, realOutputPath) => {
 		});
 };
 
+// Resolves a link target the way the file system would. This goes through the path
+// one segment at a time because `fs.realpath` turns `symlink/../file` into `file`
+// before following the symlink. The end of the path is allowed to not exist.
+const resolveLinkTarget = (linkname, base) => {
+	const isAbsolute = path.isAbsolute(linkname);
+	const root = isAbsolute ? path.parse(linkname).root : '';
+	const segments = linkname.slice(root.length).split(process.platform === 'win32' ? /[\\/]/ : '/');
+	let missing = false;
+
+	return segments.filter(x => x !== '' && x !== '.').reduce((promise, segment) => promise.then(current => {
+		if (segment === '..') {
+			if (missing) {
+				throw new Error('Unable to resolve link target: ' + linkname);
+			}
+
+			return path.dirname(current);
+		}
+
+		const next = path.join(current, segment);
+
+		return missing ? next : fsP.realpath(next).catch(_ => {
+			missing = true;
+			return next;
+		});
+	}), Promise.resolve(isAbsolute ? path.resolve(root) : base));
+};
+
+const safeLinkTarget = (linkname, base, realOutputPath) => {
+	return resolveLinkTarget(linkname, base)
+		.catch(_ => null)
+		.then(target => {
+			if (target === null || !isInside(target, realOutputPath)) {
+				throw new Error('Refusing to create a link pointing outside the output directory: ' + linkname);
+			}
+
+			return target;
+		});
+};
+
+const series = (items, fn) => items.reduce((promise, x) => promise.then(() => fn(x)), Promise.resolve());
+
+const createSymlinks = (files, prepare) => {
+	const created = [];
+
+	const create = x => prepare(x).then(entry => {
+		return safeLinkTarget(x.linkname, entry.dir, entry.realOutputPath)
+			.then(() => fsP.symlink(x.linkname, entry.dest))
+			.then(() => created.push(Object.assign({linkname: x.linkname}, entry)));
+	});
+
+	// A symlink can change where the ones created before it point to, so check
+	// them all again when they exist, even if creating one of them failed
+	const verify = () => {
+		let failure;
+
+		return series(created, x => safeLinkTarget(x.linkname, x.dir, x.realOutputPath).catch(error => {
+			failure = failure || error;
+			return fsP.unlink(x.dest);
+		})).then(() => {
+			if (failure) {
+				throw failure;
+			}
+		});
+	};
+
+	return series(files, create).then(verify, error => verify().then(() => {
+		throw error;
+	}));
+};
+
+const createHardLinks = (files, prepare) => series(files, x => prepare(x).then(entry => {
+	// Hard links are relative to the root of the archive. Symlinks are created as
+	// hard links on Windows, and those are relative to their own directory.
+	const base = x.type === 'link' ? entry.realOutputPath : entry.dir;
+
+	// The target has to exist, a hard link to a dangling symlink would be a copy of
+	// that symlink, and could point outside the output directory from its new location
+	return safeLinkTarget(x.linkname, base, entry.realOutputPath)
+		.then(target => fsP.realpath(target))
+		.then(target => fsP.link(target, entry.dest));
+}));
+
 const extractFile = (input, output, opts) => runPlugins(input, opts).then(files => {
 	if (opts.strip > 0) {
 		files = files
@@ -73,7 +161,25 @@ const extractFile = (input, output, opts) => runPlugins(input, opts).then(files 
 		return files;
 	}
 
-	return Promise.all(files.map(x => {
+	// Makes sure that the parent directory exists and is inside the output directory
+	const prepare = x => {
+		const dest = path.join(output, x.path);
+
+		return makeDir(output)
+			.then(outputPath => fsP.realpath(outputPath))
+			.then(realOutputPath => {
+				return safeMakeDir(path.dirname(dest), realOutputPath)
+					.then(dir => {
+						if (!isInside(dir, realOutputPath)) {
+							throw (new Error('Refusing to write outside output directory: ' + dir));
+						}
+
+						return {dest, dir, realOutputPath};
+					});
+			});
+	};
+
+	const writeEntry = x => {
 		const dest = path.join(output, x.path);
 		const mode = x.mode & ~process.umask();
 		const now = new Date();
@@ -82,50 +188,23 @@ const extractFile = (input, output, opts) => runPlugins(input, opts).then(files 
 			return makeDir(output)
 				.then(outputPath => fsP.realpath(outputPath))
 				.then(realOutputPath => safeMakeDir(dest, realOutputPath))
-				.then(() => fsP.utimes(dest, now, x.mtime))
-				.then(() => x);
+				.then(() => fsP.utimes(dest, now, x.mtime));
 		}
 
-		return makeDir(output)
-			.then(outputPath => fsP.realpath(outputPath))
-			.then(realOutputPath => {
-				// Attempt to ensure parent directory exists (failing if it's outside the output dir)
-				return safeMakeDir(path.dirname(dest), realOutputPath)
-					.then(() => realOutputPath);
-			})
-			.then(realOutputPath => {
-				if (x.type === 'file') {
-					return preventWritingThroughSymlink(dest, realOutputPath);
-				}
+		return prepare(x)
+			.then(entry => preventWritingThroughSymlink(dest, entry.realOutputPath))
+			.then(() => fsP.writeFile(dest, x.data, {mode}))
+			.then(() => x.type === 'file' && fsP.utimes(dest, now, x.mtime));
+	};
 
-				return realOutputPath;
-			})
-			.then(realOutputPath => {
-				return fsP.realpath(path.dirname(dest))
-					.then(realDestinationDir => {
-						if (realDestinationDir.indexOf(realOutputPath) !== 0) {
-							throw (new Error('Refusing to write outside output directory: ' + realDestinationDir));
-						}
-					});
-			})
-			.then(() => {
-				if (x.type === 'link') {
-					return fsP.link(x.linkname, dest);
-				}
+	const isSymlink = x => x.type === 'symlink' && process.platform !== 'win32';
+	const isHardLink = x => x.type === 'link' || (x.type === 'symlink' && process.platform === 'win32');
 
-				if (x.type === 'symlink' && process.platform === 'win32') {
-					return fsP.link(x.linkname, dest);
-				}
-
-				if (x.type === 'symlink') {
-					return fsP.symlink(x.linkname, dest);
-				}
-
-				return fsP.writeFile(dest, x.data, {mode});
-			})
-			.then(() => x.type === 'file' && fsP.utimes(dest, now, x.mtime))
-			.then(() => x);
-	}));
+	// Links are created last so that nothing in the archive is written through them
+	return Promise.all(files.filter(x => !isSymlink(x) && !isHardLink(x)).map(writeEntry))
+		.then(() => createSymlinks(files.filter(isSymlink), prepare))
+		.then(() => createHardLinks(files.filter(isHardLink), prepare))
+		.then(() => files);
 });
 
 module.exports = (input, output, opts) => {
